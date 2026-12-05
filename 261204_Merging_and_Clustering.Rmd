@@ -1,0 +1,867 @@
+---
+title: "02 - Unified HH29 Merging, Normalization, Clustering & UMAP (BOE8831)"
+author: "Jake"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    toc_depth: 3
+    code_folding: show
+    theme: flatly
+    df_print: paged
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(
+  echo = TRUE,
+  warning = FALSE,
+  message = FALSE,
+  fig.width = 14,
+  fig.height = 7,
+  dpi = 150
+)
+```
+
+Environment setup and config
+
+```{r Env setup}
+library(Seurat)
+library(dplyr)
+library(tibble)
+library(ggplot2)
+library(patchwork)
+library(scales)
+library(knitr)
+
+set.seed(42)
+
+# Increase globals limit for merging large Seurat objects (especially with BOE8831A1)
+options(future.globals.maxSize = 16 * 1024^3) # 16 GB
+
+# Update to match your container's mounted partition path
+qc_dir  <- "./qc_outputs"
+out_dir <- "./Seurat_objects"
+dir.create(out_dir, recursive = TRUE, showWarnings = FALSE)
+
+input_rds <- file.path(qc_dir, "BOE8831_SeuratObj_filtered_list_261204.rds")
+
+# Container safeguard:
+# Set TRUE if your container still has the Matrix >= 1.6-2 / irlba C-API mismatch
+# (computes truncated SVD via base R LAPACK instead of irlba).
+# Set FALSE if you recompiled irlba from source.
+bypass_irlba_pca <- TRUE
+
+# Dimensionality & clustering parameters
+n_hvg        <- 2000
+n_pcs        <- 30
+cluster_res  <- c(0.5, 1, 1.5) # Compute multiple resolutions for inspection
+default_res  <- "RNA_snn_res.1"
+```
+
+Import filtered seurat list and merge with split layers
+
+```{r import data}
+if (!file.exists(input_rds)) {
+  stop("Filtered Seurat list not found at: ", input_rds)
+}
+
+SeuratObj_filtered_list <- readRDS(input_rds)
+
+cat("Loaded", length(SeuratObj_filtered_list), "filtered HH29 Seurat objects:\n")
+print(sapply(SeuratObj_filtered_list, ncol))
+
+# Verify barcodes already carry sample prefixes before merging
+sample_names <- names(SeuratObj_filtered_list)
+SeuratObj_filtered_list <- setNames(lapply(sample_names, function(sid) {
+  seu <- SeuratObj_filtered_list[[sid]]
+  if (!all(grepl(paste0("^", sid, "_"), Cells(seu)))) {
+    seu <- RenameCells(seu, add.cell.id = sid)
+  }
+  return(seu)
+}), sample_names)
+
+# Merge into a single unified Seurat object
+seu_merged <- merge(
+  x = SeuratObj_filtered_list[[1]],
+  y = SeuratObj_filtered_list[-1],
+  project = "BOE8831_HH29"
+)
+
+# Ensure layers are split by sample (orig.ident)
+# (If the input objects were saved in Seurat v4 format or single-layer format, this splits them cleanly)
+if (length(Layers(seu_merged, search = "counts")) == 1) {
+  seu_merged[["RNA"]] <- split(seu_merged[["RNA"]], f = seu_merged$orig.ident)
+}
+
+# Re-establish factor ordering for sample IDs
+seu_merged$orig.ident <- factor(seu_merged$orig.ident, levels = sample_names)
+Idents(seu_merged)    <- "orig.ident"
+
+cat("\nMerged Seurat object dimensions (genes x cells):", dim(seu_merged), "\n")
+cat("Active RNA layers:\n")
+print(Layers(seu_merged[["RNA"]]))
+```
+
+Normalisation, variable features, scaling, cell cycle scoring, & PCA
+
+```{r norm to pca}
+# 1. Inspect overlap of Seurat's 2019 cell cycle genes with your chicken gene symbols
+s_genes   <- intersect(cc.genes.updated.2019$s.genes, rownames(SeuratObj_filtered_list[[1]]))
+g2m_genes <- intersect(cc.genes.updated.2019$g2m.genes, rownames(SeuratObj_filtered_list[[1]]))
+
+cat(sprintf("Matched %d/%d S-phase genes and %d/%d G2M-phase genes in Gallus gallus\n",
+            length(s_genes), length(cc.genes.updated.2019$s.genes),
+            length(g2m_genes), length(cc.genes.updated.2019$g2m.genes)))
+
+# 2. Normalize and score cell cycle per sample (keeps control-gene binning library-specific)
+sample_names <- names(SeuratObj_filtered_list)
+SeuratObj_filtered_list <- setNames(lapply(sample_names, function(sid) {
+  seu <- SeuratObj_filtered_list[[sid]]
+
+  if (!all(grepl(paste0("^", sid, "_"), Cells(seu)))) {
+    seu <- RenameCells(seu, add.cell.id = sid)
+  }
+
+  seu <- NormalizeData(
+    seu,
+    normalization.method = "LogNormalize",
+    scale.factor = 10000,
+    verbose = FALSE
+  )
+
+  seu <- CellCycleScoring(
+    seu,
+    s.features   = s_genes,
+    g2m.features = g2m_genes,
+    set.ident    = TRUE
+  )
+
+  # Optional: store difference so you can regress cycling within progenitors without erasing
+  # progenitor vs. post-mitotic neuron/mesenchyme separation if needed later
+  seu$CC.Difference <- seu$S.Score - seu$G2M.Score
+
+  return(seu)
+}), sample_names)
+
+# 3. Merge into unified Seurat v5 object (preserves split counts.<sample> and data.<sample> layers)
+seu_merged <- merge(
+  x = SeuratObj_filtered_list[[1]],
+  y = SeuratObj_filtered_list[-1],
+  project = "BOE8831_HH29"
+)
+
+if (length(Layers(seu_merged, search = "counts")) == 1) {
+  seu_merged[["RNA"]] <- split(seu_merged[["RNA"]], f = seu_merged$orig.ident)
+  seu_merged <- NormalizeData(seu_merged, verbose = FALSE)
+}
+
+seu_merged$orig.ident <- factor(seu_merged$orig.ident, levels = sample_names)
+seu_merged$Phase      <- factor(seu_merged$Phase, levels = c("G1", "S", "G2M"))
+
+# 4. Find consensus variable features across split sample layers
+seu_merged <- FindVariableFeatures(
+  seu_merged,
+  selection.method = "vst",
+  nfeatures = n_hvg,
+  verbose = FALSE
+)
+
+hvg_genes <- VariableFeatures(seu_merged)
+
+# 5. Scale variable features per layer
+# (Optionally add vars.to.regress = c("S.Score", "G2M.Score") or "CC.Difference" after inspecting UMAP)
+seu_merged <- ScaleData(
+  seu_merged,
+  features = hvg_genes,
+  verbose = FALSE
+)
+
+# 6. Run PCA (with optional irlba bypass for HPC container compatibility)
+if (bypass_irlba_pca) {
+  message("Running container-safe SVD PCA (bypassing irlba)...")
+  scaled_layers <- lapply(Layers(seu_merged[["RNA"]], search = "scale.data"), function(lyr) {
+    LayerData(seu_merged[["RNA"]], layer = lyr)[hvg_genes, , drop = FALSE]
+  })
+  scaled_mat <- do.call(cbind, scaled_layers)
+  scaled_mat <- scaled_mat[, Cells(seu_merged), drop = FALSE]
+
+  svd_res <- svd(t(scaled_mat), nu = n_pcs, nv = n_pcs)
+  embeddings <- sweep(svd_res$u, 2, svd_res$d[seq_len(n_pcs)], `*`)
+  rownames(embeddings) <- Cells(seu_merged)
+  colnames(embeddings) <- paste0("PC_", seq_len(n_pcs))
+
+  loadings <- svd_res$v
+  rownames(loadings) <- hvg_genes
+  colnames(loadings) <- paste0("PC_", seq_len(n_pcs))
+
+  seu_merged[["pca"]] <- CreateDimReducObject(
+    embeddings = embeddings,
+    loadings   = loadings,
+    stdev      = svd_res$d[seq_len(n_pcs)] / sqrt(max(1, ncol(seu_merged) - 1)),
+    key        = "PC_",
+    assay      = "RNA"
+  )
+} else {
+  seu_merged <- RunPCA(
+    seu_merged,
+    features = hvg_genes,
+    npcs = n_pcs,
+    verbose = FALSE
+  )
+}
+
+```
+
+Neighbour graph, clustering and unintegrated umap
+
+```{r}
+seu_merged <- FindNeighbors(
+  seu_merged,
+  reduction = "pca",
+  dims = 1:n_pcs,
+  verbose = FALSE
+)
+
+seu_merged <- FindClusters(
+  seu_merged,
+  resolution = cluster_res,
+  verbose = FALSE
+)
+
+seu_merged <- RunUMAP(
+  seu_merged,
+  reduction = "pca",
+  dims = 1:n_pcs,
+  seed.use = 42,
+  verbose = FALSE
+)
+
+Idents(seu_merged) <- default_res
+```
+
+Re-run Sex prediction and validation plotting. 
+This time, running on the merged samples, as previous validation plots suggested that some samples were pools of just females (A1-3), or just males (A4,A5,A9)
+
+```{r}
+# Helper to pull the full counts matrix across split layers (Seurat v5 safe)
+get_combined_counts <- function(seurat.obj, assay = "RNA") {
+  count_layers <- Layers(seurat.obj[[assay]], search = "^counts")
+  if (length(count_layers) > 1) {
+    mat_list <- lapply(count_layers, function(lyr) {
+      LayerData(seurat.obj[[assay]], layer = lyr)
+    })
+    comb <- do.call(cbind, mat_list)
+    return(comb[, Cells(seurat.obj), drop = FALSE])
+  } else {
+    return(GetAssayData(seurat.obj, assay = assay, layer = "counts"))
+  }
+}
+
+assign.sex <- function(seurat.obj) {
+  counts_mat <- get_combined_counts(seurat.obj, assay = "RNA")
+  W_genes <- as.matrix(counts_mat[grepl("W-", rownames(counts_mat)), , drop = FALSE])
+
+  if (nrow(W_genes) == 0) {
+    message("No W genes found for this object.")
+    seurat.obj@meta.data$k_clusters <- NA_integer_
+    seurat.obj@meta.data$sex        <- NA_character_
+    return(seurat.obj)
+  }
+
+  distinct_profiles <- nrow(unique(t(W_genes)))
+  if (distinct_profiles < 2) {
+    message("Fewer than 2 distinct W-gene profiles; assigning all cells as male (ZZ).")
+    seurat.obj@meta.data$k_clusters <- 1L
+    seurat.obj@meta.data$sex        <- "male"
+    return(seurat.obj)
+  }
+
+  # Perform k-means clustering with 2 centers across ALL cells in the merged object
+  set.seed(42)
+  k_res <- kmeans(t(W_genes), centers = 2)
+  seurat.obj@meta.data$k_clusters <- k_res$cluster[Cells(seurat.obj)]
+
+  k_clus_1 <- rownames(seurat.obj@meta.data[seurat.obj@meta.data$k_clusters == 1, , drop = FALSE])
+  k_clus_2 <- rownames(seurat.obj@meta.data[seurat.obj@meta.data$k_clusters == 2, , drop = FALSE])
+
+  # Compare MEAN W-linked UMIs per cell (robust to unequal male/female cell counts)
+  mean_w_1 <- mean(colSums(W_genes[, k_clus_1, drop = FALSE]))
+  mean_w_2 <- mean(colSums(W_genes[, k_clus_2, drop = FALSE]))
+
+  if (mean_w_1 < mean_w_2) {
+    k_male   <- k_clus_1
+    k_female <- k_clus_2
+  } else {
+    k_female <- k_clus_1
+    k_male   <- k_clus_2
+  }
+
+  seurat.obj@meta.data$sex <- ifelse(rownames(seurat.obj@meta.data) %in% k_male, "male", "female")
+  seurat.obj@meta.data$W_umi_sum <- as.numeric(colSums(W_genes)[Cells(seurat.obj)])
+  seurat.obj@meta.data$W_genes_detected <- as.integer(colSums(W_genes > 0)[Cells(seurat.obj)])
+
+  return(seurat.obj)
+}
+
+# 1. Run pooled sex assignment across the entire merged HH29 dataset
+seu_merged <- assign.sex(seu_merged)
+
+# 2. Per-sample + Overall summary table
+sample_levels <- levels(seu_merged$orig.ident)
+if (is.null(sample_levels)) sample_levels <- unique(as.character(seu_merged$orig.ident))
+
+meta_merged <- seu_merged@meta.data %>%
+  mutate(
+    orig.ident = factor(as.character(orig.ident), levels = sample_levels),
+    sex = factor(sex, levels = c("male", "female"))
+  )
+
+n_w_features <- sum(grepl("W-", rownames(seu_merged)))
+
+sex_summary_pooled <- meta_merged %>%
+  dplyr::group_by(Sample = orig.ident) %>%
+  dplyr::summarise(
+    `W Genes in Ref`       = n_w_features,
+    `Total Cells`          = dplyr::n(),
+    `Male Cells (ZZ)`      = sum(sex == "male", na.rm = TRUE),
+    `Female Cells (ZW)`    = sum(sex == "female", na.rm = TRUE),
+    `Male (%)`             = round(100 * mean(sex == "male", na.rm = TRUE), 1),
+    `Female (%)`           = round(100 * mean(sex == "female", na.rm = TRUE), 1),
+    `Mean W UMIs (Male)`   = round(mean(W_umi_sum[sex == "male"], na.rm = TRUE), 2),
+    `Mean W UMIs (Female)` = round(mean(W_umi_sum[sex == "female"], na.rm = TRUE), 2),
+    .groups = "drop"
+  ) %>%
+  dplyr::bind_rows(
+    dplyr::summarise(
+      meta_merged,
+      Sample                 = factor("All Merged (HH29)"),
+      `W Genes in Ref`       = n_w_features,
+      `Total Cells`          = dplyr::n(),
+      `Male Cells (ZZ)`      = sum(sex == "male", na.rm = TRUE),
+      `Female Cells (ZW)`    = sum(sex == "female", na.rm = TRUE),
+      `Male (%)`             = round(100 * mean(sex == "male", na.rm = TRUE), 1),
+      `Female (%)`           = round(100 * mean(sex == "female", na.rm = TRUE), 1),
+      `Mean W UMIs (Male)`   = round(mean(W_umi_sum[sex == "male"], na.rm = TRUE), 2),
+      `Mean W UMIs (Female)` = round(mean(W_umi_sum[sex == "female"], na.rm = TRUE), 2)
+    )
+  )
+
+kable(sex_summary_pooled, caption = "Pooled Sex Assignment Summary Across Merged HH29 Dataset")
+
+# 3. Verification Plots (Proportions, W-UMI Separation & UMAP Overlay)
+p_sex_bar <- meta_merged %>%
+  dplyr::count(orig.ident, sex) %>%
+  dplyr::group_by(orig.ident) %>%
+  dplyr::mutate(pct = 100 * n / sum(n)) %>%
+  ggplot(aes(x = orig.ident, y = pct, fill = sex)) +
+  geom_col(width = 0.7) +
+  scale_fill_manual(values = c("male" = "#3182CE", "female" = "#D53F8C"), drop = FALSE) +
+  labs(title = "Pooled Sex Proportions per Sample", x = NULL, y = "Percentage of Cells (%)", fill = "Sex") +
+  theme_bw(base_size = 11) +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1))
+
+p_w_umi <- ggplot(meta_merged, aes(x = orig.ident, y = W_umi_sum + 1, fill = sex)) +
+  geom_violin(scale = "width", trim = TRUE, alpha = 0.8, position = position_dodge(width = 0.8)) +
+  scale_y_log10() +
+  scale_fill_manual(values = c("male" = "#3182CE", "female" = "#D53F8C"), drop = FALSE) +
+  labs(
+    title = "Total W-Linked Gene UMIs (+1) by Pooled Sex Call",
+    subtitle = "Pure male libraries should now show ~100% male (0 W UMIs) without forced splitting",
+    x = NULL, y = "W-Gene UMIs + 1 (log10)", fill = "Sex"
+  ) +
+  theme_bw(base_size = 11) +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1))
+
+p_sex_umap <- DimPlot(seu_merged, reduction = "umap", group.by = "sex", shuffle = TRUE) +
+  scale_color_manual(values = c("male" = "#3182CE", "female" = "#D53F8C")) +
+  ggtitle("Updated Pooled Sex Calls on UMAP")
+
+(p_sex_bar | p_w_umi | p_sex_umap) + plot_layout(guides = "collect")
+```
+
+Appears to still be artifically assigning different sexes to cells in A1 and A2 samples that appear to fit within general female distribution
+Depth Normalised W-Score + nCount_RNA diagnostic
+
+```{r}
+# 1. Compute library-size-normalized W expression (W UMIs per 10,000 total UMIs)
+counts_mat <- get_combined_counts(seu_merged, assay = "RNA")
+w_genes_all <- rownames(counts_mat)[grepl("W-", rownames(counts_mat))]
+
+seu_merged$W_umi_sum  <- as.numeric(Matrix::colSums(counts_mat[w_genes_all, Cells(seu_merged), drop = FALSE]))
+seu_merged$W_per_10k  <- 10000 * (seu_merged$W_umi_sum / seu_merged$nCount_RNA)
+seu_merged$log1p_W10k <- log1p(seu_merged$W_per_10k)
+
+# 2. Check which W-genes are actually driving the signal (spot any cell-type-specific W genes)
+w_gene_totals <- sort(Matrix::rowSums(counts_mat[w_genes_all, , drop = FALSE]), decreasing = TRUE)
+print(head(w_gene_totals, 15))
+
+# 3. Inspect bimodal distribution of depth-normalized W expression across ALL cells
+p_hist <- ggplot(seu_merged@meta.data, aes(x = log1p_W10k, fill = orig.ident)) +
+  geom_histogram(bins = 80, alpha = 0.85) +
+  facet_wrap(~ orig.ident, scales = "free_y", ncol = 3) +
+  labs(
+    title = "Depth-Normalized W-Linked Expression per Sample: log1p(W UMIs per 10k UMIs)",
+    subtitle = "ZZ males peak near 0–1; ZW females peak cleanly around 3–4",
+    x = "log1p(W UMIs per 10k)", y = "Cell Count"
+  ) +
+  theme_bw(base_size = 11) +
+  theme(legend.position = "none")
+
+p_hist
+
+# Run 1D k-means on depth-normalized log1p_W10k across all cells
+set.seed(42)
+km_norm <- kmeans(seu_merged$log1p_W10k, centers = c(0.5, 3.5))
+male_cluster <- which.min(km_norm$centers)
+
+seu_merged$sex <- ifelse(km_norm$cluster == male_cluster, "male", "female")
+
+# Verify clean separation across samples and on UMAP
+table(Sample = seu_merged$orig.ident, Sex = seu_merged$sex)
+```
+
+Verification Plots with updated sex labels
+
+```{r updated-sex-verification-plots, fig.width=16, fig.height=5.5}
+seu_merged$sex <- factor(
+  ifelse(seu_merged$log1p_W10k > 1.75, "female", "male"),
+  levels = c("male", "female")
+)
+
+sample_levels <- levels(seu_merged$orig.ident)
+if (is.null(sample_levels)) sample_levels <- unique(as.character(seu_merged$orig.ident))
+
+meta_merged <- seu_merged@meta.data %>%
+  dplyr::mutate(
+    orig.ident = factor(as.character(orig.ident), levels = sample_levels),
+    sex = factor(as.character(sex), levels = c("male", "female"))
+  )
+
+p_sex_bar <- meta_merged %>%
+  dplyr::count(orig.ident, sex) %>%
+  dplyr::group_by(orig.ident) %>%
+  dplyr::mutate(pct = 100 * n / sum(n)) %>%
+  ggplot(aes(x = orig.ident, y = pct, fill = sex)) +
+  geom_col(width = 0.7) +
+  scale_fill_manual(values = c("male" = "#3182CE", "female" = "#D53F8C"), drop = FALSE) +
+  labs(
+    title = "Depth-Normalized Sex Proportions per Sample",
+    x = NULL, y = "Percentage of Cells (%)", fill = "Sex"
+  ) +
+  theme_bw(base_size = 11) +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1), legend.position = "none")
+
+p_w_norm <- ggplot(meta_merged, aes(x = orig.ident, y = log1p_W10k, fill = sex)) +
+  geom_violin(scale = "count", trim = TRUE, alpha = 0.8, position = position_dodge(width = 0.75)) +
+  geom_point(
+    aes(color = sex),
+    position = position_jitterdodge(jitter.width = 0.15, dodge.width = 0.75),
+    size = 0.2, alpha = 0.15, show.legend = FALSE
+  ) +
+  geom_hline(yintercept = 1.75, linetype = "dashed", color = "#1A202C", linewidth = 0.6) +
+  scale_fill_manual(values = c("male" = "#3182CE", "female" = "#D53F8C"), drop = FALSE) +
+  scale_color_manual(values = c("male" = "#2B6CB0", "female" = "#B83280"), drop = FALSE) +
+  labs(
+    title = "Depth-Normalized W Expression (Scaled by Cell Count)",
+    subtitle = "Dashed line = 1.75 cutoff | Violin width reflects cell count",
+    x = NULL, y = "log1p(W UMIs per 10k)", fill = "Sex"
+  ) +
+  theme_bw(base_size = 11) +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1), legend.position = "none")
+
+p_sex_umap <- DimPlot(seu_merged, reduction = "umap", group.by = "sex", shuffle = TRUE) +
+  scale_color_manual(values = c("male" = "#3182CE", "female" = "#D53F8C"), drop = FALSE) +
+  labs(title = "Updated Depth-Normalized Sex Calls on UMAP", color = "Sex")
+
+(p_sex_bar | p_w_norm | p_sex_umap) + plot_layout(guides = "collect")
+```
+
+
+Diagnostic UMAP visualisations
+
+```{r umap-diagnostics, fig.width=16, fig.height=15}
+p_clust <- DimPlot(seu_merged, reduction = "umap", group.by = default_res, label = TRUE, repel = TRUE) +
+  ggtitle(paste0("Clusters (", default_res, ")")) +
+  NoLegend()
+
+p_sample <- DimPlot(seu_merged, reduction = "umap", group.by = "orig.ident", shuffle = TRUE) +
+  ggtitle("Sample / Replicate (orig.ident)")
+
+p_phase <- DimPlot(seu_merged, reduction = "umap", group.by = "Phase", shuffle = TRUE) +
+  scale_color_manual(values = c("G1" = "#718096", "S" = "#38A169", "G2M" = "#DD6B20")) +
+  ggtitle("Cell Cycle Phase (Seurat 2019)")
+
+p_sex <- DimPlot(seu_merged, reduction = "umap", group.by = "sex", shuffle = TRUE) +
+  scale_color_manual(values = c("male" = "#3182CE", "female" = "#D53F8C")) +
+  ggtitle("Assigned Sex (W-Chromosome K-Means)")
+
+p_doublet <- DimPlot(seu_merged, reduction = "umap", group.by = "scDblFinder.class", shuffle = TRUE) +
+  scale_color_manual(values = c("singlet" = "#3182CE", "doublet" = "#D53F8C")) +
+  ggtitle("Doublet predictions")
+
+p_qc <- FeaturePlot(seu_merged, features = c("nFeature_RNA", "percent.mt", "log10GenesPerUMI"), ncol = 3)
+
+# 3x3 layout: 6 categorical DimPlots across rows 1-2 + 3 continuous FeaturePlots on row 3
+((p_clust | p_sample | p_phase) / (p_sex | p_doublet | plot_spacer()) / p_qc) +
+  plot_layout(heights = c(1, 1, 1))
+```
+
+```{r split-by-sample-umap, fig.width=16, fig.height=15}
+DimPlot(seu_merged, reduction = "umap", split.by = "orig.ident", ncol = 4) +
+  ggtitle("Unintegrated UMAP Split by Sample (Check Replicate Overlap)") +
+  NoLegend()
+```
+
+Examining doublet distribution on a per-sample basis
+
+```{r doublet-umap-per-sample, fig.width=16, fig.height=15}
+
+sample_levels <- levels(seu_merged$orig.ident)
+if (is.null(sample_levels)) sample_levels <- sort(unique(as.character(seu_merged$orig.ident)))
+
+# Build one UMAP panel per sample overlaid on the full combined dataset background
+doublet_sample_plots <- lapply(sample_levels, function(sid) {
+  # Create a sample-specific status column (all other samples plotted as light grey background)
+  status_vec <- ifelse(
+    as.character(seu_merged$orig.ident) != sid,
+    "Other samples",
+    as.character(seu_merged$scDblFinder.class)
+  )
+  seu_merged$tmp_dbl_status <- factor(
+    status_vec,
+    levels = c("Other samples", "singlet", "doublet")
+  )
+
+  n_dbl <- sum(status_vec == "doublet", na.rm = TRUE)
+  n_tot <- sum(as.character(seu_merged$orig.ident) == sid, na.rm = TRUE)
+  pct_dbl <- round(100 * n_dbl / max(n_tot, 1), 2)
+
+  DimPlot(
+    seu_merged,
+    reduction = "umap",
+    group.by  = "tmp_dbl_status",
+    order     = c("doublet", "singlet", "Other samples"), # draw doublets on top
+    pt.size   = 0.25
+  ) +
+    scale_color_manual(
+      values = c(
+        "Other samples" = "#E2E8F0",
+        "singlet"       = "#3182CE",
+        "doublet"       = "#D53F8C"
+      ),
+      drop = FALSE
+    ) +
+    labs(
+      title    = sid,
+      subtitle = sprintf("Doublets: %d / %d (%.2f%%)", n_dbl, n_tot, pct_dbl),
+      color    = "Cell Status"
+    ) +
+    theme_bw(base_size = 10) +
+    theme(
+      panel.grid = element_blank(),
+      plot.title = element_text(face = "bold")
+    )
+})
+
+# Clean up temporary metadata column
+seu_merged$tmp_dbl_status <- NULL
+
+# Combine into a 4-column grid with a single shared legend
+wrap_plots(doublet_sample_plots, ncol = 4) +
+  plot_layout(guides = "collect") &
+  theme(legend.position = "bottom")
+```
+
+```{r cluster-doublet-summary, fig.width=15, fig.height=8}
+# 1. Summarize doublet proportions, BOE8831A7 contribution, and QC metrics per cluster
+cluster_dbl_summary <- seu_merged@meta.data %>%
+  dplyr::mutate(
+    cluster   = as.character(.data[[default_res]]),
+    is_dbl    = (as.character(scDblFinder.class) == "doublet"),
+    is_a7_dbl = (as.character(orig.ident) == "BOE8831A7" & is_dbl)
+  ) %>%
+  dplyr::group_by(cluster) %>%
+  dplyr::summarise(
+    Total_Cells      = dplyr::n(),
+    Predicted_Dbls   = sum(is_dbl, na.rm = TRUE),
+    Doublet_Pct      = round(100 * mean(is_dbl, na.rm = TRUE), 1),
+    A7_Doublets      = sum(is_a7_dbl, na.rm = TRUE),
+    A7_Dbl_Pct_Clust = round(100 * mean(is_a7_dbl, na.rm = TRUE), 1),
+    Median_UMIs      = round(median(nCount_RNA, na.rm = TRUE)),
+    Median_Genes     = round(median(nFeature_RNA, na.rm = TRUE)),
+    Median_MT_Pct    = round(median(percent.mt, na.rm = TRUE), 2),
+    Median_Novelty   = round(median(log10GenesPerUMI, na.rm = TRUE), 3),
+    .groups          = "drop"
+  ) %>%
+  dplyr::arrange(dplyr::desc(Doublet_Pct))
+
+kable(
+  cluster_dbl_summary,
+  caption = sprintf("Cluster Doublet & QC Summary Ranked by Doublet %% (%s)", default_res)
+)
+
+# Order clusters from highest to lowest total doublet percentage
+cluster_order <- cluster_dbl_summary$cluster
+
+# 2. Prepare per-sample doublet breakdown per cluster
+plot_dbl_by_sample <- seu_merged@meta.data %>%
+  dplyr::mutate(
+    cluster = factor(as.character(.data[[default_res]]), levels = rev(cluster_order)),
+    is_dbl  = (as.character(scDblFinder.class) == "doublet")
+  ) %>%
+  dplyr::group_by(cluster, orig.ident) %>%
+  dplyr::summarise(
+    n_dbl = sum(is_dbl, na.rm = TRUE),
+    .groups = "drop"
+  ) %>%
+  dplyr::left_join(
+    dplyr::select(cluster_dbl_summary, cluster, Total_Cells),
+    by = "cluster"
+  ) %>%
+  dplyr::mutate(
+    pct_of_cluster = 100 * n_dbl / pmax(Total_Cells, 1),
+    cluster = factor(cluster, levels = rev(cluster_order))
+  )
+
+cluster_qc_ordered <- cluster_dbl_summary %>%
+  dplyr::mutate(cluster = factor(cluster, levels = rev(cluster_order)))
+
+# Panel A: Stacked % of cluster cells that are predicted doublets, colored by sample
+p_dbl_stack <- ggplot(plot_dbl_by_sample, aes(x = pct_of_cluster, y = cluster, fill = orig.ident)) +
+  geom_col(width = 0.75) +
+  geom_vline(xintercept = 50, linetype = "dashed", color = "#E53E3E", linewidth = 0.6) +
+  labs(
+    title    = "Predicted Doublets (% of Cluster) by Sample",
+    subtitle = "Dashed red line = 50% doublet threshold",
+    x        = "% of Cluster Cells Predicted as Doublets",
+    y        = sprintf("Cluster (%s)", default_res),
+    fill     = "Sample"
+  ) +
+  theme_bw(base_size = 11) +
+  theme(panel.grid.minor = element_blank())
+
+# Panel B: Total cluster size (helps distinguish tiny outlier islands from major lineages)
+p_clust_size <- ggplot(cluster_qc_ordered, aes(x = Total_Cells, y = cluster)) +
+  geom_col(fill = "#4A5568", width = 0.72) +
+  geom_text(aes(label = Total_Cells), hjust = -0.15, size = 3) +
+  scale_x_continuous(expand = expansion(mult = c(0, 0.25))) +
+  labs(
+    title    = "Cluster Size",
+    subtitle = "Total cells",
+    x        = "Cells",
+    y        = NULL
+  ) +
+  theme_bw(base_size = 11) +
+  theme(
+    axis.text.y = element_blank(),
+    axis.ticks.y = element_blank(),
+    panel.grid.minor = element_blank()
+  )
+
+# Panel C: Median % Mitochondrial reads per cluster (flags stressed/lysed doublet clusters)
+p_clust_mt <- ggplot(cluster_qc_ordered, aes(x = Median_MT_Pct, y = cluster, fill = Median_MT_Pct)) +
+  geom_col(width = 0.72) +
+  scale_fill_gradient(low = "#3182CE", high = "#E53E3E") +
+  labs(
+    title    = "Median % MT",
+    subtitle = "Stressed/ambient check",
+    x        = "Median % MT",
+    y        = NULL
+  ) +
+  theme_bw(base_size = 11) +
+  theme(
+    axis.text.y = element_blank(),
+    axis.ticks.y = element_blank(),
+    legend.position = "none",
+    panel.grid.minor = element_blank()
+  )
+
+(p_dbl_stack | p_clust_size | p_clust_mt) +
+  plot_layout(widths = c(2.4, 1, 1), guides = "collect") &
+  theme(legend.position = "bottom")
+```
+
+Removing cluster 28 doublets. The defining feature of this cluster is the high percentage of doublets. They also include the small A7 doublet cluster that appears to correspond to a high mitochondrial %
+
+```{r remove-cluster28-all-doublets, fig.width=18, fig.height=6}
+sample_levels <- levels(seu_merged$orig.ident)
+if (is.null(sample_levels)) sample_levels <- sort(unique(as.character(seu_merged$orig.ident)))
+
+# 1. Capture pre-removal counts per sample for the summary table
+pre_counts <- seu_merged@meta.data %>%
+  dplyr::mutate(orig.ident = factor(as.character(orig.ident), levels = sample_levels)) %>%
+  dplyr::group_by(Sample = orig.ident) %>%
+  dplyr::summarise(
+    Cells_Before = dplyr::n(),
+    .groups = "drop"
+  )
+
+# 2. Flag target cells: ALL predicted doublets residing in cluster 28
+clust_vec  <- as.character(seu_merged@meta.data[[default_res]])
+is_c28_dbl <- (clust_vec == "28") & (as.character(seu_merged$scDblFinder.class) == "doublet")
+
+seu_merged$c28_removal_status <- factor(
+  dplyr::case_when(
+    is_c28_dbl        ~ "Removed: Cluster 28 Doublets (All Samples)",
+    clust_vec == "28" ~ "Retained: Cluster 28 Singlets",
+    TRUE              ~ "Retained: All Other Clusters"
+  ),
+  levels = c(
+    "Retained: All Other Clusters",
+    "Retained: Cluster 28 Singlets",
+    "Removed: Cluster 28 Doublets (All Samples)"
+  )
+)
+
+n_removed <- sum(is_c28_dbl, na.rm = TRUE)
+n_c28_tot <- sum(clust_vec == "28", na.rm = TRUE)
+
+# Lock axis limits so Before, After, and Singlet/Doublet UMAPs share identical framing
+umap_coords <- Embeddings(seu_merged, "umap")
+x_lims <- range(umap_coords[, 1], na.rm = TRUE)
+y_lims <- range(umap_coords[, 2], na.rm = TRUE)
+
+# 3. Panel 1: BEFORE removal (highlighting target Cluster 28 doublets on top)
+p_before <- DimPlot(
+  seu_merged,
+  reduction = "umap",
+  group.by  = "c28_removal_status",
+  order     = c(
+    "Removed: Cluster 28 Doublets (All Samples)",
+    "Retained: Cluster 28 Singlets",
+    "Retained: All Other Clusters"
+  ),
+  pt.size   = 0.25
+) +
+  scale_color_manual(
+    values = c(
+      "Retained: All Other Clusters"               = "#CBD5E0",
+      "Retained: Cluster 28 Singlets"              = "#3182CE",
+      "Removed: Cluster 28 Doublets (All Samples)" = "#E53E3E"
+    ),
+    drop = FALSE
+  ) +
+  coord_cartesian(xlim = x_lims, ylim = y_lims) +
+  labs(
+    title    = "1. Before Removal (Cluster 28 Doublets)",
+    subtitle = sprintf("Red = %d removed | Blue = %d retained C28 singlets",
+                       n_removed, n_c28_tot - n_removed),
+    color    = NULL
+  ) +
+  theme_bw(base_size = 10.5) +
+  theme(panel.grid = element_blank(), legend.position = "bottom")
+
+# 4. Subset out the targeted Cluster 28 doublets
+cells_to_keep <- Cells(seu_merged)[!is_c28_dbl]
+seu_merged$c28_removal_status <- NULL
+seu_merged <- subset(seu_merged, cells = cells_to_keep)
+
+# 5. Panel 2: AFTER removal cluster UMAP
+p_after <- DimPlot(
+  seu_merged,
+  reduction = "umap",
+  group.by  = default_res,
+  label     = TRUE,
+  label.size = 3.2,
+  repel     = TRUE,
+  pt.size   = 0.25
+) +
+  coord_cartesian(xlim = x_lims, ylim = y_lims) +
+  labs(
+    title    = sprintf("2. After Removal (%s Clusters)", default_res),
+    subtitle = sprintf("Retained %s total cells", format(ncol(seu_merged), big.mark = ","))
+  ) +
+  theme_bw(base_size = 10.5) +
+  theme(panel.grid = element_blank()) +
+  NoLegend()
+
+# 6. Panel 3: Updated Singlet vs. Doublet UMAP after Cluster 28 doublet removal
+seu_merged$scDblFinder.class <- factor(
+  as.character(seu_merged$scDblFinder.class),
+  levels = c("singlet", "doublet")
+)
+
+p_dbl_updated <- DimPlot(
+  seu_merged,
+  reduction = "umap",
+  group.by  = "scDblFinder.class",
+  order     = c("doublet", "singlet"),
+  pt.size   = 0.25
+) +
+  scale_color_manual(
+    values = c("singlet" = "#3182CE", "doublet" = "#D53F8C"),
+    drop   = FALSE
+  ) +
+  coord_cartesian(xlim = x_lims, ylim = y_lims) +
+  labs(
+    title    = "3. Updated Singlet / Doublet Distribution",
+    subtitle = sprintf("Remaining doublets: %s (%.2f%%)",
+                       format(sum(seu_merged$scDblFinder.class == "doublet", na.rm = TRUE), big.mark = ","),
+                       100 * mean(seu_merged$scDblFinder.class == "doublet", na.rm = TRUE)),
+    color    = "Prediction"
+  ) +
+  theme_bw(base_size = 10.5) +
+  theme(panel.grid = element_blank(), legend.position = "bottom")
+
+# Display 3-panel comparison plot
+p_before | p_after | p_dbl_updated
+
+# 7. Per-sample summary table after Cluster 28 doublet removal
+post_summary <- seu_merged@meta.data %>%
+  dplyr::mutate(orig.ident = factor(as.character(orig.ident), levels = sample_levels)) %>%
+  dplyr::group_by(Sample = orig.ident) %>%
+  dplyr::summarise(
+    Cells_After        = dplyr::n(),
+    Retained_Singlets  = sum(scDblFinder.class == "singlet", na.rm = TRUE),
+    Remaining_Doublets = sum(scDblFinder.class == "doublet", na.rm = TRUE),
+    .groups            = "drop"
+  ) %>%
+  dplyr::right_join(pre_counts, by = "Sample") %>%
+  dplyr::mutate(
+    Cells_After        = dplyr::coalesce(Cells_After, 0L),
+    Retained_Singlets  = dplyr::coalesce(Retained_Singlets, 0L),
+    Remaining_Doublets = dplyr::coalesce(Remaining_Doublets, 0L),
+    C28_Dbls_Removed   = Cells_Before - Cells_After,
+    Pct_Removed        = round(100 * C28_Dbls_Removed / pmax(Cells_Before, 1), 2),
+    Remaining_Dbl_Pct  = round(100 * Remaining_Doublets / pmax(Cells_After, 1), 2)
+  ) %>%
+  dplyr::select(
+    Sample,
+    Cells_Before,
+    C28_Dbls_Removed,
+    Pct_Removed,
+    Cells_After,
+    Retained_Singlets,
+    Remaining_Doublets,
+    Remaining_Dbl_Pct
+  )
+
+# Append dataset-wide Total row
+total_row <- post_summary %>%
+  dplyr::summarise(
+    Sample             = factor("Total"),
+    Cells_Before       = sum(Cells_Before),
+    C28_Dbls_Removed   = sum(C28_Dbls_Removed),
+    Pct_Removed        = round(100 * sum(C28_Dbls_Removed) / pmax(sum(Cells_Before), 1), 2),
+    Cells_After        = sum(Cells_After),
+    Retained_Singlets  = sum(Retained_Singlets),
+    Remaining_Doublets = sum(Remaining_Doublets),
+    Remaining_Dbl_Pct  = round(100 * sum(Remaining_Doublets) / pmax(sum(Cells_After), 1), 2)
+  )
+
+post_summary_table <- dplyr::bind_rows(post_summary, total_row)
+
+kable(
+  post_summary_table,
+  caption = "Per-Sample Cell Counts Before and After Removing Cluster 28 Doublets"
+)
+```
+
+Save integrated seurat RDS 
+
+```{r save}
+saveRDS(seu_merged, file = file.path(out_dir, "HH29_merged_unintegrated_261204.rds"))
+cat("Saved merged Seurat object to:", file.path(out_dir, "HH29_merged_unintegrated_261204.rds"), "\n")
+```
+

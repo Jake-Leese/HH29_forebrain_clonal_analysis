@@ -1,0 +1,893 @@
+---
+title: "261203_PreProcessing_QC"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    toc_depth: 3
+    code_folding: show
+    theme: flatly
+    df_print: paged
+date: "2026-12-03"
+---
+
+```{r setup, include=FALSE}
+
+.libPaths("/R/libs/R_scvi_integration_v3.4/")
+
+knitr::opts_chunk$set(
+  echo = TRUE,          # Show code (collapsible via code_folding: hide)
+  warning = FALSE,      # Suppress package/Seurat warnings in report
+  message = FALSE,      # Suppress status messages in report
+  dpi = 300
+)
+
+library(Seurat)
+library(tidyverse)
+library(grid)
+library(gridExtra)
+library(clustree)
+library(sctransform)
+library(patchwork)
+library(RColorBrewer)
+library(ggrepel)
+library(viridis) 
+library(scCustomize)
+library(rtracklayer)
+library(SeuratExtend)
+library(SeuratDisk)
+library(class)
+library(loupeR)
+library(scDblFinder)
+library(BiocParallel)
+library(dplyr)
+library(knitr)
+library(scales)
+
+# Load custom functions
+source("/data/Neural_Annotation/src/Functions/David/fp_stage_sc.R")
+source("/data/Neural_Annotation/src/Functions/Clustering_and_Harmony_functions.R")
+source("/data/Neural_Annotation/src/Functions/Make_heatmap.R")
+source("/data/Neural_Annotation/src/Functions/Plotting_functions.R")
+source("/data/Neural_Annotation/src/Functions/reduction_correction.R")
+source("/data/Neural_Annotation/src/Functions/Export_clone_freqs.R")
+source("/data/Neural_Annotation/src/Functions/Export_Seurat_to_AnnData.R")
+
+# Define paths
+# Base nf-core/scrnaseq mtx_conversions directory
+base_dir <- "./Seurat_objects/nfcore_filtered_matrices"
+out_dir  <- "./qc_outputs"
+dir.create(out_dir, recursive = TRUE, showWarnings = FALSE)
+plot_path <- "./Plots/2612_QC/"
+rds_path  <- "./Seurat_objects/"
+dir.create(plot_path, showWarnings = FALSE, recursive = TRUE)
+dir.create(rds_path, showWarnings = FALSE, recursive = TRUE)
+
+# All 9 samples from the MultiQC / Cell Ranger run
+samples <- paste0("BOE8831A", 1:9)
+stage_label <- "HH29"    # Adjust if processing separately stages samples
+stage_order <- c("HH29")
+
+# GEM-X / HT multiplet rate (~0.4% per 1,000 cells; use 0.008 for standard Next GEM)
+multiplet_rate_per_1k <- 0.004
+
+# Minimal gene floor used ONLY to exclude empty debris during scDblFinder simulation
+min_genes_for_dbl <- 200
+
+# Set TRUE to bypass Matrix/irlba C-API mismatch in containers; FALSE if irlba was recompiled
+use_dense_pca <- TRUE
+
+# Define transgene (e.g. eGFP or GFP) to remove
+TransGene <- "GFP"
+```
+
+Import filtered matrices as separate seurat objects
+
+```{r Importing data}
+load_raw_seurat <- function(sample_id, base_path) {
+  rds_path <- file.path(base_path, sample_id, paste0(sample_id, "_filtered_matrix.rds"))
+  if (!file.exists(rds_path)) {
+    stop("File not found: ", rds_path)
+  }
+
+  obj <- readRDS(rds_path)
+  if (inherits(obj, "Seurat")) {
+    return(obj)
+  } else if (inherits(obj, "SingleCellExperiment")) {
+    return(CreateSeuratObject(counts = counts(obj), project = sample_id, min.cells = 0, min.features = 0))
+  } else {
+    return(CreateSeuratObject(counts = obj, project = sample_id, min.cells = 0, min.features = 0))
+  }
+}
+
+SeuratObj_list <- setNames(
+  lapply(samples, load_raw_seurat, base_path = base_dir),
+  samples
+)
+
+# Remove the GFP transgene feature before calculating QC metrics or running scDblFinder
+SeuratObj_list <- lapply(SeuratObj_list, function(obj) {
+  subset(obj, features = setdiff(rownames(obj), TransGene))
+})
+
+SeuratObj_list <- setNames(lapply(names(SeuratObj_list), function(obj_id) {
+  seurat_obj <- SeuratObj_list[[obj_id]]
+
+  # Set orig.ident, uniform stage ("HH29"), and library/replicate run ID
+  seurat_obj$orig.ident        <- obj_id
+  seurat_obj@meta.data$stage   <- rep(stage_label, ncol(seurat_obj))
+  seurat_obj@meta.data$run     <- rep(obj_id, ncol(seurat_obj))
+
+  # Add metadata for "stage_start" and "FACS" for compatibility with lineage tracing dataset
+  seurat_obj@meta.data$stage_start <- rep("uninfected", nrow(seurat_obj[[]]))
+  seurat_obj@meta.data$FACS        <- rep("uninf", nrow(seurat_obj[[]]))
+
+  # Rename cells by appending orig.ident (avoid double-prefixing)
+  cell_ids <- Cells(seurat_obj)
+  ident    <- seurat_obj$orig.ident
+  if (!all(grepl(paste0("^", obj_id, "_"), cell_ids))) {
+    seurat_obj <- RenameCells(
+      object = seurat_obj,
+      new.names = paste(ident, cell_ids, sep = "_")
+    )
+  }
+
+  # Calculate quality metrics
+  message(paste("Calculating percent.Ribosomal for ID:", obj_id))
+  seurat_obj$percent.Ribosomal <- PercentageFeatureSet(seurat_obj, pattern = "^RP[LS]")
+
+  message(paste("Calculating percent.mt for ID:", obj_id))
+  seurat_obj$percent.mt <- PercentageFeatureSet(seurat_obj, pattern = "^MT-")
+
+  message(paste("Calculating log10GenesPerUMI for ID:", obj_id))
+  seurat_obj$log10GenesPerUMI <- log10(seurat_obj$nFeature_RNA) / log10(seurat_obj$nCount_RNA)
+
+  # Helper log10 columns for MAD reference overlays
+  seurat_obj$log10_nCount      <- log10(seurat_obj$nCount_RNA + 1)
+  seurat_obj$log10_nFeature    <- log10(seurat_obj$nFeature_RNA + 1)
+  seurat_obj$cellranger_status <- ifelse(obj_id == "BOE8831A9", "FAIL (Cell Ranger)", "PASS")
+
+  # Convert character columns to factors
+  meta_data <- seurat_obj@meta.data
+  for (col_name in colnames(meta_data)) {
+    if (is.character(meta_data[[col_name]])) {
+      if (col_name == "stage") {
+        meta_data[[col_name]] <- factor(meta_data[[col_name]], levels = stage_order)
+      } else {
+        meta_data[[col_name]] <- factor(meta_data[[col_name]])
+      }
+    }
+  }
+  seurat_obj@meta.data <- meta_data
+
+  return(seurat_obj)
+}), names(SeuratObj_list))
+
+sapply(SeuratObj_list, ncol)
+```
+
+Removing GFP counts from the data
+
+Run per-sample doublet detection prior to QC filtered at \>=200 genes/cell to ensure empty droplets don't skew estimates
+
+```{r Doublet detection}
+dense_pca_processing <- function(e, dims = 20, ...) {
+  prcomp(t(as.matrix(e)), rank. = dims, center = TRUE, scale. = FALSE)$x
+}
+
+run_per_sample_doublets <- function(seu, rate_per_1k = 0.004, min_genes = 200, dense_pca = TRUE) {
+  valid_cells <- colnames(seu)[seu$nFeature_RNA > min_genes]
+  seu_sub <- subset(seu, cells = valid_cells)
+
+  expected_dbr <- min((ncol(seu_sub) / 1000) * rate_per_1k, 0.40)
+  sce <- as.SingleCellExperiment(seu_sub)
+
+  if (dense_pca) {
+    sce <- scDblFinder(
+      sce,
+      dbr = expected_dbr,
+      processing = dense_pca_processing,
+      BPPARAM = SerialParam(RNGseed = 42)
+    )
+  } else {
+    sce <- scDblFinder(
+      sce,
+      dbr = expected_dbr,
+      BPPARAM = SerialParam(RNGseed = 42)
+    )
+  }
+
+  seu$scDblFinder.score        <- NA_real_
+  seu$scDblFinder.class        <- paste0("<= ", min_genes, " genes")
+  seu$scDblFinder.expected_dbr <- round(expected_dbr * 100, 2)
+
+  seu$scDblFinder.score[valid_cells] <- sce$scDblFinder.score
+  seu$scDblFinder.class[valid_cells] <- as.character(sce$scDblFinder.class)
+
+  return(seu)
+}
+
+SeuratObj_list <- lapply(
+  SeuratObj_list,
+  run_per_sample_doublets,
+  rate_per_1k = multiplet_rate_per_1k,
+  min_genes   = min_genes_for_dbl,
+  dense_pca   = use_dense_pca
+)
+
+
+```
+
+Summarise doublet output
+
+```{r}
+doublet_summary <- bind_rows(lapply(names(SeuratObj_list), function(obj_id) {
+  meta <- SeuratObj_list[[obj_id]]@meta.data
+
+  n_total     <- nrow(meta)
+  n_singlets  <- sum(meta$scDblFinder.class == "singlet", na.rm = TRUE)
+  n_doublets  <- sum(meta$scDblFinder.class == "doublet", na.rm = TRUE)
+  n_evaluated <- n_singlets + n_doublets
+  n_excluded  <- n_total - n_evaluated
+
+  tibble(
+    Sample                = obj_id,
+    Total_Cells           = n_total,
+    Low_Gene_Excluded     = n_excluded,
+    Evaluated_Cells       = n_evaluated,
+    Singlets              = n_singlets,
+    Estimated_Doublets    = n_doublets,
+    Expected_DBR_Pct      = meta$scDblFinder.expected_dbr[1],
+    Doublet_Pct_Evaluated = round(100 * n_doublets / pmax(n_evaluated, 1), 2),
+    Doublet_Pct_Total     = round(100 * n_doublets / pmax(n_total, 1), 2)
+  )
+})) %>%
+  bind_rows(
+    summarise(
+      .,
+      Sample                = "Total",
+      Total_Cells           = sum(Total_Cells),
+      Low_Gene_Excluded     = sum(Low_Gene_Excluded),
+      Evaluated_Cells       = sum(Evaluated_Cells),
+      Singlets              = sum(Singlets),
+      Estimated_Doublets    = sum(Estimated_Doublets),
+      Expected_DBR_Pct      = NA_real_,
+      Doublet_Pct_Evaluated = round(100 * sum(Estimated_Doublets) / sum(Evaluated_Cells), 2),
+      Doublet_Pct_Total     = round(100 * sum(Estimated_Doublets) / sum(Total_Cells), 2)
+    )
+  )
+
+kable(doublet_summary, caption = "Summary of Estimated Doublets per Sample (scDblFinder)")
+```
+
+Visual assessment of QC metrics and MAD reference thresholds
+
+```{r}
+# Per-sample medians & reference MAD cutoffs
+
+meta_all <- bind_rows(lapply(SeuratObj_list, function(seu) {
+  seu@meta.data %>%
+    mutate(across(where(is.factor), as.character)) %>%
+    rownames_to_column("barcode")
+}))
+meta_all$orig.ident <- factor(meta_all$orig.ident, levels = samples)
+
+mad_ref <- meta_all %>%
+  group_by(orig.ident, cellranger_status) %>%
+  summarise(
+    n_cells          = n(),
+    umi_median       = round(median(nCount_RNA)),
+    umi_minus2mad    = round(10^(median(log10_nCount) - 2 * mad(log10_nCount))),
+    umi_minus3mad    = round(10^(median(log10_nCount) - 3 * mad(log10_nCount))),
+    umi_plus3mad     = round(10^(median(log10_nCount) + 3 * mad(log10_nCount))),
+    gene_median      = round(median(nFeature_RNA)),
+    gene_minus2mad   = round(10^(median(log10_nFeature) - 2 * mad(log10_nFeature))),
+    gene_minus3mad   = round(10^(median(log10_nFeature) - 3 * mad(log10_nFeature))),
+    gene_plus3mad    = round(10^(median(log10_nFeature) + 3 * mad(log10_nFeature))),
+    novelty_median   = round(median(log10GenesPerUMI), 3),
+    novelty_minus3mad = round(median(log10GenesPerUMI) - 3 * mad(log10GenesPerUMI), 3),
+    mt_median        = round(median(percent.mt), 2),
+    mt_plus2mad      = round(median(percent.mt) + 2 * mad(percent.mt), 2),
+    mt_plus3mad      = round(median(percent.mt) + 3 * mad(percent.mt), 2),
+    ribo_median      = round(median(percent.Ribosomal), 2),
+    dbl_pct          = round(100 * mean(scDblFinder.class == "doublet", na.rm = TRUE), 1),
+    .groups = "drop"
+  )
+
+kable(
+  mad_ref,
+  caption = "Per-Sample Medians, Reference MAD Cutoffs, Novelty (log10GenesPerUMI), and Doublet Rates"
+)
+
+```
+
+Violin plots
+
+```{r violin-mad-guides, fig.width=14, fig.height=14}
+status_colors <- c("PASS" = "#2B6CB0", "FAIL (Cell Ranger)" = "#C53030")
+
+# Subsample up to 2,500 cells per sample for dot overlay so dense libraries (A1, A7) stay legible and fast
+set.seed(42)
+meta_dots <- meta_all %>%
+  group_by(orig.ident) %>%
+  slice_sample(n = 2500) %>%
+  ungroup()
+
+p_umi <- ggplot(meta_all, aes(x = orig.ident, y = nCount_RNA, fill = cellranger_status)) +
+  geom_violin(scale = "width", trim = TRUE, alpha = 0.70) +
+  geom_jitter(
+    data = meta_dots,
+    width = 0.18, height = 0, size = 0.25, alpha = 0.18, color = "#1A202C"
+  ) +
+  geom_boxplot(width = 0.14, outlier.shape = NA, fill = "white", alpha = 0.85) +
+  geom_errorbar(data = mad_ref, aes(x = orig.ident, ymin = umi_minus2mad, ymax = umi_minus2mad),
+                inherit.aes = FALSE, color = "#DD6B20", linetype = "solid", linewidth = 0.85, width = 0.72) +
+  geom_errorbar(data = mad_ref, aes(x = orig.ident, ymin = umi_minus3mad, ymax = umi_minus3mad),
+                inherit.aes = FALSE, color = "#E53E3E", linetype = "dashed", linewidth = 0.85, width = 0.72) +
+  geom_errorbar(data = mad_ref, aes(x = orig.ident, ymin = umi_plus3mad, ymax = umi_plus3mad),
+                inherit.aes = FALSE, color = "#805AD5", linetype = "dotted", linewidth = 0.85, width = 0.72) +
+  scale_y_continuous(
+    labels = comma,
+    oob = scales::squish,
+    limits = c(0, 100000)
+  ) +
+  scale_fill_manual(values = status_colors) +
+  labs(
+    title = "Total UMIs per Cell (nCount_RNA, capped at 100,000)",
+    subtitle = "Orange = -2 MAD | Red dashed = -3 MAD | Purple dotted = +3 MAD (dots = up to 2,500 cells/sample)",
+    x = NULL, y = "UMIs (log10)"
+  ) +
+  theme_bw(base_size = 11) +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1), legend.position = "none")
+
+p_gene <- ggplot(meta_all, aes(x = orig.ident, y = nFeature_RNA, fill = cellranger_status)) +
+  geom_violin(scale = "width", trim = TRUE, alpha = 0.70) +
+  geom_jitter(
+    data = meta_dots,
+    width = 0.18, height = 0, size = 0.25, alpha = 0.18, color = "#1A202C"
+  ) +
+  geom_boxplot(width = 0.14, outlier.shape = NA, fill = "white", alpha = 0.85) +
+  geom_errorbar(data = mad_ref, aes(x = orig.ident, ymin = gene_minus2mad, ymax = gene_minus2mad),
+                inherit.aes = FALSE, color = "#DD6B20", linetype = "solid", linewidth = 0.85, width = 0.72) +
+  geom_errorbar(data = mad_ref, aes(x = orig.ident, ymin = gene_minus3mad, ymax = gene_minus3mad),
+                inherit.aes = FALSE, color = "#E53E3E", linetype = "dashed", linewidth = 0.85, width = 0.72) +
+  geom_errorbar(data = mad_ref, aes(x = orig.ident, ymin = gene_plus3mad, ymax = gene_plus3mad),
+                inherit.aes = FALSE, color = "#805AD5", linetype = "dotted", linewidth = 0.85, width = 0.72) +
+  scale_y_continuous(labels = comma, limits = c(0, 10000)) +
+  scale_fill_manual(values = status_colors) +
+  labs(
+    title = "Detected Genes per Cell (nFeature_RNA)",
+    subtitle = "Orange = -2 MAD | Red dashed = -3 MAD | Purple dotted = +3 MAD",
+    x = NULL, y = "Genes (log10)"
+  ) +
+  theme_bw(base_size = 11) +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1), legend.position = "none")
+
+p_mt <- ggplot(meta_all, aes(x = orig.ident, y = percent.mt, fill = cellranger_status)) +
+  geom_violin(scale = "width", trim = TRUE, alpha = 0.70) +
+  geom_jitter(
+    data = meta_dots,
+    width = 0.18, height = 0, size = 0.25, alpha = 0.18, color = "#1A202C"
+  ) +
+  geom_boxplot(width = 0.14, outlier.shape = NA, fill = "white", alpha = 0.85) +
+  geom_errorbar(data = mad_ref, aes(x = orig.ident, ymin = mt_plus2mad, ymax = mt_plus2mad),
+                inherit.aes = FALSE, color = "#DD6B20", linetype = "solid", linewidth = 0.85, width = 0.72) +
+  geom_errorbar(data = mad_ref, aes(x = orig.ident, ymin = mt_plus3mad, ymax = mt_plus3mad),
+                inherit.aes = FALSE, color = "#E53E3E", linetype = "dashed", linewidth = 0.85, width = 0.72) +
+  scale_y_continuous(limits = c(0, 50), oob = scales::squish) +
+  scale_fill_manual(values = status_colors) +
+  labs(
+    title = "Mitochondrial Read Fraction (percent.mt, capped at 50%)",
+    subtitle = "Orange = +2 MAD | Red dashed = +3 MAD",
+    x = NULL, y = "% Mitochondrial"
+  ) +
+  theme_bw(base_size = 11) +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1), legend.position = "none")
+
+p_ribo <- ggplot(meta_all, aes(x = orig.ident, y = percent.Ribosomal, fill = cellranger_status)) +
+  geom_violin(scale = "width", trim = TRUE, alpha = 0.70) +
+  geom_jitter(
+    data = meta_dots,
+    width = 0.18, height = 0, size = 0.25, alpha = 0.18, color = "#1A202C"
+  ) +
+  geom_boxplot(width = 0.14, outlier.shape = NA, fill = "white", alpha = 0.85) +
+  scale_fill_manual(values = status_colors) +
+  labs(
+    title = "Ribosomal Read Fraction (percent.Ribosomal)",
+    subtitle = "Pattern: ^RP[LS]",
+    x = NULL, y = "% Ribosomal"
+  ) +
+  theme_bw(base_size = 11) +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1), legend.position = "none")
+
+p_novelty <- ggplot(meta_all, aes(x = orig.ident, y = log10GenesPerUMI, fill = cellranger_status)) +
+  geom_violin(scale = "width", trim = TRUE, alpha = 0.70) +
+  geom_jitter(
+    data = meta_dots,
+    width = 0.18, height = 0, size = 0.25, alpha = 0.18, color = "#1A202C"
+  ) +
+  geom_boxplot(width = 0.14, outlier.shape = NA, fill = "white", alpha = 0.85) +
+  geom_hline(yintercept = 0.80, color = "#2F855A", linetype = "dashed", linewidth = 0.7) +
+  geom_errorbar(data = mad_ref, aes(x = orig.ident, ymin = novelty_minus3mad, ymax = novelty_minus3mad),
+                inherit.aes = FALSE, color = "#E53E3E", linetype = "dashed", linewidth = 0.85, width = 0.72) +
+  scale_fill_manual(values = status_colors) +
+  labs(
+    title = "Transcriptional Complexity (log10GenesPerUMI)",
+    subtitle = "Green dashed = 0.80 standard benchmark | Red dashed = sample -3 MAD",
+    x = NULL, y = "log10(Genes) / log10(UMIs)"
+  ) +
+  theme_bw(base_size = 11) +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1))
+
+# Print combined patchwork layout (for HTML knit)
+((p_umi | p_gene) / (p_mt | p_ribo) / p_novelty) +
+  plot_layout(guides = "collect") & theme(legend.position = "bottom")
+
+```
+
+Joint Complexity & Doublet Scatter Plots
+
+```{r}
+p_scatter_mt <- ggplot(meta_all, aes(x = nCount_RNA, y = nFeature_RNA, color = percent.mt)) +
+  geom_point(size = 0.35, alpha = 0.5) +
+  geom_vline(data = mad_ref, aes(xintercept = umi_minus3mad), color = "#E53E3E", linetype = "dashed", linewidth = 0.5) +
+  geom_hline(data = mad_ref, aes(yintercept = gene_minus3mad), color = "#E53E3E", linetype = "dashed", linewidth = 0.5) +
+  geom_hline(data = mad_ref, aes(yintercept = gene_minus2mad), color = "#DD6B20", linetype = "solid", linewidth = 0.45) +
+  scale_x_log10(labels = comma) +
+  scale_y_log10(labels = comma) +
+  scale_color_viridis_c(option = "magma", direction = -1, limits = c(0, 25), oob = scales::squish) +
+  facet_wrap(~ orig.ident, ncol = 3) +
+  labs(
+    title = "nCount_RNA vs. nFeature_RNA Colored by % Mitochondrial",
+    subtitle = "Orange solid = -2 MAD genes | Red dashed = -3 MAD UMIs & genes",
+    x = "Total UMIs per Cell (log10)", y = "Detected Genes per Cell (log10)", color = "% MT"
+  ) +
+  theme_bw(base_size = 11)
+
+p_scatter_dbl <- ggplot(meta_all, aes(x = nCount_RNA, y = nFeature_RNA, color = scDblFinder.class)) +
+  geom_point(size = 0.35, alpha = 0.5) +
+  geom_vline(data = mad_ref, aes(xintercept = umi_plus3mad), color = "#805AD5", linetype = "dotted", linewidth = 0.55) +
+  scale_x_log10(labels = comma) +
+  scale_y_log10(labels = comma) +
+  scale_color_manual(values = c("singlet" = "#2B6CB0", "doublet" = "#E53E3E", "<= 200 genes" = "#CBD5E0")) +
+  facet_wrap(~ orig.ident, ncol = 3) +
+  labs(
+    title = "nCount_RNA vs. nFeature_RNA Colored by scDblFinder Classification",
+    subtitle = "Purple dotted vertical line = +3 MAD UMIs",
+    x = "Total UMIs per Cell (log10)", y = "Detected Genes per Cell (log10)", color = "Doublet Call"
+  ) +
+  theme_bw(base_size = 11) +
+  guides(color = guide_legend(override.aes = list(size = 3, alpha = 1)))
+
+p_scatter_mt
+p_scatter_dbl
+```
+
+Define & Apply manual per-sample thresholds
+
+```{r}
+# EDIT THESE THRESHOLDS BASED ON VISUAL INSPECTION OF SECTION 4 AND MAD THRESHOLDS WHERE THEY SIT BETWEEN BIMODAL DISTRIBUTION
+# Min UMI set based on rough -2 and -3 MAD values for A1-A3 samples 
+# Max UMI around +3 MAD for BOE8831A1
+# Min genes threshold (2500) consistently sits around midpoint between sample-wise distributions
+manual_thresholds <- tribble(
+  ~sample_id,  ~min_umi, ~max_umi, ~min_genes, ~max_genes, ~min_novelty, ~max_mt, ~exclude_sample,
+  "BOE8831A1",     4500,    70000,       2500,       10000,         0.80,      15,           FALSE,
+  "BOE8831A2",     4500,    70000,       2500,       10000,         0.80,      15,           FALSE,
+  "BOE8831A3",     4500,    70000,       2500,       10000,         0.80,      15,           FALSE,
+  "BOE8831A4",     4500,    70000,       2500,       10000,         0.80,      15,           FALSE,
+  "BOE8831A5",     4500,    70000,       2500,       10000,         0.80,      15,           FALSE,
+  "BOE8831A6",     4500,    70000,       2500,       10000,         0.80,      15,           FALSE,
+  "BOE8831A7",     4500,    70000,       2500,       10000,         0.80,      15,           FALSE,
+  "BOE8831A8",     4500,    70000,       2500,       10000,         0.80,      15,           FALSE,
+  "BOE8831A9",     4500,    70000,       2500,       10000,         0.80,      15,           FALSE
+)
+
+```
+
+Plot manual thresholds on violin plots
+
+```{r violin-manual-guides, fig.width=14, fig.height=14}
+# Prepare manual threshold lines for plotting (mark excluded samples)
+manual_plot_df <- manual_thresholds %>%
+  mutate(
+    orig.ident = factor(sample_id, levels = levels(meta_all$orig.ident)),
+    sample_status = ifelse(exclude_sample, "Excluded Sample", "Retained Sample")
+  )
+
+# Active thresholds only (so excluded libraries don't clutter active threshold bars)
+active_thresh_df <- manual_plot_df %>%
+  filter(!exclude_sample)
+
+# Join sample_status onto meta_all for fill coloring
+meta_manual_view <- meta_all %>%
+  left_join(select(manual_plot_df, orig.ident, sample_status), by = "orig.ident")
+
+status_colors_manual <- c(
+  "Retained Sample" = "#2B6CB0",
+  "Excluded Sample" = "#A0AEC0"
+)
+
+# 1. Total UMIs (nCount_RNA) with manual min_umi & max_umi
+p_man_umi <- ggplot(meta_manual_view, aes(x = orig.ident, y = nCount_RNA, fill = sample_status)) +
+  geom_violin(scale = "width", trim = TRUE, alpha = 0.70) +
+  geom_jitter(
+    data = meta_dots,
+    aes(x = orig.ident, y = nCount_RNA),
+    inherit.aes = FALSE,
+    width = 0.18, height = 0, size = 0.25, alpha = 0.18, color = "#1A202C"
+  ) +
+  geom_boxplot(width = 0.14, outlier.shape = NA, fill = "white", alpha = 0.85) +
+  geom_errorbar(
+    data = active_thresh_df,
+    aes(x = orig.ident, ymin = min_umi, ymax = min_umi),
+    inherit.aes = FALSE, color = "#008080", linetype = "solid", linewidth = 0.95, width = 0.74
+  ) +
+  geom_errorbar(
+    data = active_thresh_df,
+    aes(x = orig.ident, ymin = max_umi, ymax = max_umi),
+    inherit.aes = FALSE, color = "#008080", linetype = "dashed", linewidth = 0.95, width = 0.74
+  ) +
+  scale_y_continuous(
+    labels = comma,
+    oob = scales::squish,
+    limits = c(0, 100000)
+  ) +
+  scale_fill_manual(values = status_colors_manual) +
+  labs(
+    title = "Total UMIs per Cell with Manual Cutoffs (capped at 100,000)",
+    subtitle = "Teal solid = min_umi | Teal dashed = max_umi (squished at 100k cap if >100k)",
+    x = NULL, y = "UMIs (log10)", fill = NULL
+  ) +
+  theme_bw(base_size = 11) +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1), legend.position = "none")
+
+# 2. Detected Genes (nFeature_RNA) with manual min_genes & max_genes
+p_man_gene <- ggplot(meta_manual_view, aes(x = orig.ident, y = nFeature_RNA, fill = sample_status)) +
+  geom_violin(scale = "width", trim = TRUE, alpha = 0.70) +
+  geom_jitter(
+    data = meta_dots,
+    aes(x = orig.ident, y = nFeature_RNA),
+    inherit.aes = FALSE,
+    width = 0.18, height = 0, size = 0.25, alpha = 0.18, color = "#1A202C"
+  ) +
+  geom_boxplot(width = 0.14, outlier.shape = NA, fill = "white", alpha = 0.85) +
+  geom_errorbar(
+    data = active_thresh_df,
+    aes(x = orig.ident, ymin = min_genes, ymax = min_genes),
+    inherit.aes = FALSE, color = "#008080", linetype = "solid", linewidth = 0.95, width = 0.74
+  ) +
+  geom_errorbar(
+    data = active_thresh_df,
+    aes(x = orig.ident, ymin = max_genes, ymax = max_genes),
+    inherit.aes = FALSE, color = "#008080", linetype = "dashed", linewidth = 0.95, width = 0.74
+  ) +
+  scale_y_continuous(labels = comma, limits = c(0, 10000)) +
+  scale_fill_manual(values = status_colors_manual) +
+  labs(
+    title = "Detected Genes per Cell with Manual Cutoffs",
+    subtitle = "Teal solid = min_genes | Teal dashed = max_genes",
+    x = NULL, y = "Genes (log10)", fill = NULL
+  ) +
+  theme_bw(base_size = 11) +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1), legend.position = "none")
+
+# 3. Mitochondrial % (percent.mt) with manual max_mt
+p_man_mt <- ggplot(meta_manual_view, aes(x = orig.ident, y = percent.mt, fill = sample_status)) +
+  geom_violin(scale = "width", trim = TRUE, alpha = 0.70) +
+  geom_jitter(
+    data = meta_dots,
+    aes(x = orig.ident, y = percent.mt),
+    inherit.aes = FALSE,
+    width = 0.18, height = 0, size = 0.25, alpha = 0.18, color = "#1A202C"
+  ) +
+  geom_boxplot(width = 0.14, outlier.shape = NA, fill = "white", alpha = 0.85) +
+  geom_errorbar(
+    data = active_thresh_df,
+    aes(x = orig.ident, ymin = max_mt, ymax = max_mt),
+    inherit.aes = FALSE, color = "#008080", linetype = "dashed", linewidth = 0.95, width = 0.74
+  ) +
+  scale_y_continuous(limits = c(0, 50), oob = scales::squish) +
+  scale_fill_manual(values = status_colors_manual) +
+  labs(
+    title = "Mitochondrial Read Fraction with Manual Cutoff (capped at 50%)",
+    subtitle = "Teal dashed = max_mt",
+    x = NULL, y = "% Mitochondrial", fill = NULL
+  ) +
+  theme_bw(base_size = 11) +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1), legend.position = "none")
+
+# 4. Transcriptional Complexity (log10GenesPerUMI) with manual min_novelty
+p_man_novelty <- ggplot(meta_manual_view, aes(x = orig.ident, y = log10GenesPerUMI, fill = sample_status)) +
+  geom_violin(scale = "width", trim = TRUE, alpha = 0.70) +
+  geom_jitter(
+    data = meta_dots,
+    aes(x = orig.ident, y = log10GenesPerUMI),
+    inherit.aes = FALSE,
+    width = 0.18, height = 0, size = 0.25, alpha = 0.18, color = "#1A202C"
+  ) +
+  geom_boxplot(width = 0.14, outlier.shape = NA, fill = "white", alpha = 0.85) +
+  geom_errorbar(
+    data = active_thresh_df,
+    aes(x = orig.ident, ymin = min_novelty, ymax = min_novelty),
+    inherit.aes = FALSE, color = "#008080", linetype = "solid", linewidth = 0.95, width = 0.74
+  ) +
+  scale_fill_manual(values = status_colors_manual) +
+  labs(
+    title = "Transcriptional Complexity with Manual Cutoff (log10GenesPerUMI)",
+    subtitle = "Teal solid = min_novelty",
+    x = NULL, y = "log10(Genes) / log10(UMIs)", fill = NULL
+  ) +
+  theme_bw(base_size = 11) +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1))
+
+# Combine into a 2x2 grid
+((p_man_umi | p_man_gene) / (p_man_mt | p_man_novelty)) +
+  plot_layout(guides = "collect") & theme(legend.position = "bottom")
+```
+
+
+
+```{r}
+# Apply thresholds and subset retained samples into SeuratObj_filtered_list
+kept_names <- manual_thresholds %>%
+  filter(!exclude_sample) %>%
+  pull(sample_id)
+
+SeuratObj_filtered_list <- setNames(lapply(kept_names, function(obj_id) {
+  seu <- SeuratObj_list[[obj_id]]
+  th  <- manual_thresholds %>% filter(sample_id == obj_id)
+
+  keep_cells <- colnames(seu)[
+    seu$nCount_RNA       >= th$min_umi &
+    seu$nCount_RNA       <= th$max_umi &
+    seu$nFeature_RNA     >= th$min_genes &
+    seu$nFeature_RNA     <= th$max_genes &
+    seu$log10GenesPerUMI >= th$min_novelty &
+    seu$percent.mt       <= th$max_mt
+  ]
+
+  subset(seu, cells = keep_cells)
+}), kept_names)
+
+filtered_names <- names(SeuratObj_filtered_list)
+cat("Retained cell counts per filtered sample:\n")
+print(sapply(SeuratObj_filtered_list, ncol))
+```
+
+Plot distributions after filtering
+
+```{r post-filtering-violin-plots, fig.width=14, fig.height=14}
+# Extract metadata from the filtered Seurat objects (retained singlets only)
+meta_filtered_post <- bind_rows(lapply(SeuratObj_filtered_list, function(seu) {
+  seu@meta.data %>%
+    mutate(across(where(is.factor), as.character)) %>%
+    rownames_to_column("barcode")
+}))
+meta_filtered_post$orig.ident <- factor(
+  meta_filtered_post$orig.ident,
+  levels = names(SeuratObj_filtered_list)
+)
+
+# Subsample up to 2,500 retained singlets per sample for dot overlay
+set.seed(42)
+meta_filtered_dots <- meta_filtered_post %>%
+  dplyr::group_by(orig.ident) %>%
+  dplyr::slice_sample(n = 2500) %>%
+  dplyr::ungroup()
+
+# 1. Total UMIs (nCount_RNA) - Post-QC
+p_post_umi <- ggplot(meta_filtered_post, aes(x = orig.ident, y = nCount_RNA)) +
+  geom_violin(fill = "#2B6CB0", scale = "width", trim = TRUE, alpha = 0.70) +
+  geom_jitter(
+    data = meta_filtered_dots,
+    aes(x = orig.ident, y = nCount_RNA),
+    inherit.aes = FALSE,
+    width = 0.18, height = 0, size = 0.25, alpha = 0.18, color = "#1A202C"
+  ) +
+  geom_boxplot(width = 0.14, outlier.shape = NA, fill = "white", alpha = 0.85) +
+  scale_y_continuous(
+    labels = comma,
+    oob = scales::squish,
+    limits = c(0, 100000)
+  ) +
+  labs(
+    title = "Post-QC Total UMIs per Cell (Retained Singlets)",
+    subtitle = "Dots = up to 2,500 retained cells per sample",
+    x = NULL, y = "UMIs"
+  ) +
+  theme_bw(base_size = 11) +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1))
+
+# 2. Detected Genes (nFeature_RNA) - Post-QC
+p_post_gene <- ggplot(meta_filtered_post, aes(x = orig.ident, y = nFeature_RNA)) +
+  geom_violin(fill = "#2B6CB0", scale = "width", trim = TRUE, alpha = 0.70) +
+  geom_jitter(
+    data = meta_filtered_dots,
+    aes(x = orig.ident, y = nFeature_RNA),
+    inherit.aes = FALSE,
+    width = 0.18, height = 0, size = 0.25, alpha = 0.18, color = "#1A202C"
+  ) +
+  geom_boxplot(width = 0.14, outlier.shape = NA, fill = "white", alpha = 0.85) +
+  scale_y_continuous(
+    labels = comma,
+    oob = scales::squish,
+    limits = c(0, 10000)
+  ) +
+  labs(
+    title = "Post-QC Detected Genes per Cell (Retained Singlets)",
+    x = NULL, y = "Genes"
+  ) +
+  theme_bw(base_size = 11) +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1))
+
+# 3. Mitochondrial % (percent.mt) - Post-QC
+p_post_mt <- ggplot(meta_filtered_post, aes(x = orig.ident, y = percent.mt)) +
+  geom_violin(fill = "#2B6CB0", scale = "width", trim = TRUE, alpha = 0.70) +
+  geom_jitter(
+    data = meta_filtered_dots,
+    aes(x = orig.ident, y = percent.mt),
+    inherit.aes = FALSE,
+    width = 0.18, height = 0, size = 0.25, alpha = 0.18, color = "#1A202C"
+  ) +
+  geom_boxplot(width = 0.14, outlier.shape = NA, fill = "white", alpha = 0.85) +
+  scale_y_continuous(limits = c(0, 50), oob = scales::squish) +
+  labs(
+    title = "Post-QC Mitochondrial Read Fraction (Retained Singlets)",
+    x = NULL, y = "% Mitochondrial"
+  ) +
+  theme_bw(base_size = 11) +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1))
+
+# 4. Transcriptional Complexity (log10GenesPerUMI) - Post-QC
+p_post_novelty <- ggplot(meta_filtered_post, aes(x = orig.ident, y = log10GenesPerUMI)) +
+  geom_violin(fill = "#2B6CB0", scale = "width", trim = TRUE, alpha = 0.70) +
+  geom_jitter(
+    data = meta_filtered_dots,
+    aes(x = orig.ident, y = log10GenesPerUMI),
+    inherit.aes = FALSE,
+    width = 0.18, height = 0, size = 0.25, alpha = 0.18, color = "#1A202C"
+  ) +
+  geom_boxplot(width = 0.14, outlier.shape = NA, fill = "white", alpha = 0.85) +
+  labs(
+    title = "Post-QC Transcriptional Complexity (log10GenesPerUMI)",
+    x = NULL, y = "log10(Genes) / log10(UMIs)"
+  ) +
+  theme_bw(base_size = 11) +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1))
+
+# Combine into a 2x2 grid
+((p_post_umi | p_post_gene) / (p_post_mt | p_post_novelty))
+```
+
+
+Sex assignment
+
+```{r}
+assign.sex <- function(seurat.obj) {
+  # Extract W genes based on the "W-" pattern (drop = FALSE preserves matrix if 1 W- gene exists)
+  counts_mat <- GetAssayData(seurat.obj, assay = "RNA", layer = "counts")
+  W_genes <- as.matrix(counts_mat[grepl("W-", rownames(counts_mat)), , drop = FALSE])
+
+  # If there are no W genes, return the object unchanged
+  if (nrow(W_genes) == 0) {
+    message("No W genes found for this object.")
+    seurat.obj@meta.data$k_clusters <- NA_integer_
+    seurat.obj@meta.data$sex        <- NA_character_
+    return(seurat.obj)
+  }
+
+  # Guard: if all cells have identical W-gene profiles (e.g., all 0s in a pure male sample),
+  # kmeans(..., centers = 2) would throw an error ("more cluster centers than distinct data points")
+  distinct_profiles <- nrow(unique(t(W_genes)))
+  if (distinct_profiles < 2) {
+    message("Fewer than 2 distinct W-gene profiles; assigning all cells as male (ZZ).")
+    seurat.obj@meta.data$k_clusters <- 1L
+    seurat.obj@meta.data$sex        <- "male"
+    return(seurat.obj)
+  }
+
+  # Perform k-means clustering with 2 clusters on the transpose of W gene counts
+  set.seed(42)
+  k_clusters <- kmeans(t(W_genes), centers = 2)
+  k_clusters <- data.frame(cluster = k_clusters$cluster)
+  seurat.obj@meta.data$k_clusters <- k_clusters[match(colnames(seurat.obj), rownames(k_clusters)), "cluster"]
+
+  # Identify rows for each k-means cluster
+  k_clus_1 <- rownames(seurat.obj@meta.data[seurat.obj@meta.data$k_clusters == 1, , drop = FALSE])
+  k_clus_2 <- rownames(seurat.obj@meta.data[seurat.obj@meta.data$k_clusters == 2, , drop = FALSE])
+
+  # Determine which cluster corresponds to male (ZZ, low W) or female (ZW, high W)
+  sumclus1 <- sum(W_genes[, k_clus_1, drop = FALSE])
+  sumclus2 <- sum(W_genes[, k_clus_2, drop = FALSE])
+
+  if (sumclus1 < sumclus2) {
+    k_male   <- k_clus_1
+    k_female <- k_clus_2
+  } else {
+    k_female <- k_clus_1
+    k_male   <- k_clus_2
+  }
+
+  # Add sex data to meta.data
+  seurat.obj@meta.data$sex <- ifelse(rownames(seurat.obj@meta.data) %in% k_male, "male", "female")
+
+  return(seurat.obj)
+}
+
+# Apply the assign.sex function to each filtered object
+SeuratObj_filtered_list <- setNames(lapply(filtered_names, function(obj_id) {
+  message(paste("Assigning sex for ID:", obj_id))
+  assign.sex(SeuratObj_filtered_list[[obj_id]])
+}), filtered_names)
+```
+
+Sex assignment verification & W-Chromosome expression check
+
+```{r}
+sex_summary <- bind_rows(lapply(filtered_names, function(obj_id) {
+  seu <- SeuratObj_filtered_list[[obj_id]]
+  counts_mat <- GetAssayData(seu, assay = "RNA", layer = "counts")
+  w_idx <- grepl("W-", rownames(counts_mat))
+  seu$W_umi_sum <- if (any(w_idx)) Matrix::colSums(counts_mat[w_idx, , drop = FALSE]) else 0
+
+  seu@meta.data %>%
+    mutate(orig.ident = as.character(orig.ident)) %>%
+    group_by(Sample = orig.ident) %>%
+    summarise(
+      `W Genes Detected`    = sum(w_idx),
+      `Total Cells`         = n(),
+      `Male Cells (ZZ)`     = sum(sex == "male", na.rm = TRUE),
+      `Female Cells (ZW)`   = sum(sex == "female", na.rm = TRUE),
+      `Male (%)`            = round(100 * mean(sex == "male", na.rm = TRUE), 1),
+      `Female (%)`          = round(100 * mean(sex == "female", na.rm = TRUE), 1),
+      `Mean W UMIs (Male)`  = round(mean(W_umi_sum[sex == "male"], na.rm = TRUE), 2),
+      `Mean W UMIs (Female)`= round(mean(W_umi_sum[sex == "female"], na.rm = TRUE), 2),
+      .groups = "drop"
+    )
+}))
+
+kable(sex_summary, caption = "Post-QC Sex Assignment Summary and Mean W-Linked UMI Counts per Assigned Sex")
+
+# Plot sex proportions across filtered samples
+meta_filtered <- bind_rows(lapply(SeuratObj_filtered_list, function(seu) {
+  counts_mat <- GetAssayData(seu, assay = "RNA", layer = "counts")
+  w_idx <- grepl("W-", rownames(counts_mat))
+  seu$W_umi_sum <- if (any(w_idx)) Matrix::colSums(counts_mat[w_idx, , drop = FALSE]) else 0
+  seu@meta.data %>%
+    mutate(across(where(is.factor), as.character)) %>%
+    rownames_to_column("barcode")
+}))
+meta_filtered$orig.ident <- factor(meta_filtered$orig.ident, levels = filtered_names)
+
+p_sex_bar <- meta_filtered %>%
+  dplyr::count(orig.ident, sex) %>%
+  dplyr::group_by(orig.ident) %>%
+  dplyr::mutate(pct = 100 * n / sum(n)) %>%
+  ggplot(aes(x = orig.ident, y = pct, fill = sex)) +
+  geom_col(width = 0.7) +
+  scale_fill_manual(values = c("male" = "#3182CE", "female" = "#D53F8C")) +
+  labs(title = "Assigned Sex Proportions (Post-QC Singlets)", x = NULL, y = "Percentage of Cells (%)", fill = "Sex") +
+  theme_bw(base_size = 11) +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1))
+
+p_w_umi <- ggplot(meta_filtered, aes(x = orig.ident, y = W_umi_sum + 1, fill = sex)) +
+  geom_violin(scale = "width", trim = TRUE, alpha = 0.8) +
+  scale_y_log10() +
+  scale_fill_manual(values = c("male" = "#3182CE", "female" = "#D53F8C")) +
+  labs(title = "Total W-Linked Gene UMIs (+1) by Assigned Sex",
+       subtitle = "Verify clean separation between ZZ males (~0 W UMIs) and ZW females",
+       x = NULL, y = "W-Gene UMIs + 1 (log10)", fill = "Sex") +
+  theme_bw(base_size = 11) +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1))
+
+p_sex_bar | p_w_umi
+```
+
+Save Seurat lists as RDS objects
+
+```{r save-rds, eval = FALSE}
+saveRDS(SeuratObj_filtered_list, file = file.path(out_dir, "BOE8831_SeuratObj_filtered_list_261204.rds"))
+write.csv(sex_summary,           file = file.path(out_dir, "BOE8831_postQC_sex_summary_261204.csv"), row.names = FALSE)
+```
+

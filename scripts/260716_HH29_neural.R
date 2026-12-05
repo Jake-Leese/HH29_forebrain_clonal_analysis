@@ -211,6 +211,12 @@ ggsave(paste0(plot_path, 'HH12_neural.dimplot.orig.ident.png'),    # Specify fil
        Dimplot_orig_ident, 
        height = 12, width = 14, units = 'cm', dpi = 400)
 
+# Feature plots
+sc_custom_feature_plot("FOXG1",
+                       HH29_neural,
+                       "HH29_neural",
+                       "umap",
+                       format = "png")
 
 # QC check across clusters. Sometimes poor quality cells (Low counts/features; high percent.mt) will cluster together.
 # Visually check these with violin plots. Look for any anomalous clusters and compare with their distribution in the umap. 
@@ -283,7 +289,31 @@ create_loupe_from_seurat(
 Idents(HH29_neural) <- HH29_neural$cluster_10
 
 table(HH29_neural$cluster_10)
-HH29_Hypo <- subset(HH29_neural, idents = c("14","18","21","23","24","25","27"))
+
+# Subsetting cells based on cluster IDs.
+# For cluster 6, most cells are Telenecephalon (FOXG1 +ve). 
+# Subsetting only those cluster 6 cells that do not express cluster 6
+
+# Judging by Feature plot of FOXG1, the subcluster that we want has zero FOXG1 expression
+DefaultAssay(HH29_neural) <- "RNA"
+c6_foxg1_neg_cells <- WhichCells(HH29_neural, idents = "6", expression = FOXG1 == 0)
+
+# Check FOXG1 -ve cluster 6 cells in a DimPlot
+highlight_plot <- DimPlot(HH29_neural, 
+                          reduction = "umap", # Change to "tsne" if applicable to your pipeline
+                          cells.highlight = c6_foxg1_neg_cells, 
+                          cols.highlight = "red", 
+                          cols = "grey85") +
+  ggtitle("Highlighted: Cluster 6 & FOXG1-ve (46 cells)")
+ggsave(paste0(plot_path, 'HH29_neural.highlight.clst_6_foxg1_negative.png'),    # Specify file name
+       highlight_plot, 
+       height = 12, width = 14, units = 'cm', dpi = 400)
+
+# Extract the cells belonging to original list of clusters
+other_cluster_cells <- WhichCells(HH29_neural, idents = c("14", "18", "21", "23", "24", "25", "27"))
+
+# Combine the lists and subset the Seurat object
+HH29_Hypo <- subset(HH29_neural, cells = c(other_cluster_cells, c6_foxg1_neg_cells))
 
 # Check meta.data cols for sequencing data
 colnames(HH29_Hypo@meta.data)
@@ -318,19 +348,21 @@ HH29_Hypo <- RunUMAP(HH29_Hypo, dims = 1:30, verbose = TRUE, reduction = "pca", 
 
 
 # Check batch integration. Looks good. No need to perform further integration
-DimPlot(
+HH29_Hypo_original_clusters <- DimPlot(
   HH29_Hypo,
   reduction = "umap",
-  group.by = "sample_id",  # Specify resolution here
+  group.by = "cluster_10",  # Specify resolution here
   label = TRUE,
   label.size = 2
 ) + 
   theme(aspect.ratio = 1) +
-  labs(title = "HH29_Hypo sample ID")
-
+  labs(title = "HH29_Hypo - original neural clusters")
+ggsave('./Plots/HH29_Hypo/2608_Unfiltered/HH29_Hypo.dimplot.original_clusters.png',      # Specify file name 
+       HH29_Hypo_original_clusters, 
+       height = 12, width = 14, units = 'cm', dpi = 300)
 
 Clustree <- clustree(HH29_Hypo, prefix = "SCT_snn_res.")
-ggsave('./Plots/HH29_Hypo/HH29_Hypo.clustree.png',      # Specify file name 
+ggsave('./Plots/HH29_Hypo/2608_Unfiltered/HH29_Hypo.clustree.png',      # Specify file name 
        Clustree, 
        height = 23, width = 25, units = 'cm', dpi = 200)
 
@@ -341,9 +373,14 @@ sc_custom_feature_plot("FOXG1",
                        "umap",
                        format = "png")
 
+# Clean up meta.data
+colnames(HH29_Hypo@meta.data)
+HH29_Hypo$HH29_neural_cluster_10 <- HH29_Hypo$cluster_10
+clean_meta <- c("leiden","scvi_leiden_2","to_remove","cluster_2","cluster_4","cluster_6","cluster_8","cluster_10","seurat_clusters")
+HH29_Hypo@meta.data[clean_meta] <- NULL
 
-saveRDS(HH29_Hypo, paste0(rds_path, "HH29_Hypo_260804.RDS"))
-
+# Save RDS
+saveRDS(HH29_Hypo, paste0(rds_path, "HH29_Hypo_260818.RDS"))
 
 
 ###############################################

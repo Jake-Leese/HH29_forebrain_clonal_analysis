@@ -1,0 +1,283 @@
+---
+title: "HH29 Chicken scRNA-seq: Per-Sample SCTransform (Selective Sex Regression), PCA & UMAP"
+author: "BOE8831 Pipeline"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    theme: flatly
+    code_folding: show
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(
+  echo    = TRUE,
+  warning = FALSE,
+  message = TRUE
+)
+```
+
+## 1. Parameters & Data Loading
+
+```{r load-libraries-and-data}
+library(Seurat)
+library(dplyr)
+library(ggplot2)
+library(patchwork)
+library(Matrix)
+library(knitr)
+
+# --- Pipeline Parameters ---
+rds_path          <- "./Seurat_objects/"   # Update to your post-C28-removal RDS path
+sex_regress_sids   <- c("BOE8831A6", "BOE8831A7", "BOE8831A8") # Mixed-sex pools only
+n_hvg              <- 3000
+n_pcs              <- 30
+cluster_res        <- c(0.2, 0.4, 0.6, 0.8)
+default_res        <- "SCT_snn_res.0.4"
+bypass_irlba_pca   <- FALSE                               # Set TRUE if container irlba/BLAS throws errors
+
+# Load cleaned Seurat object (including rescued BOE8831A9 cells)
+seu_merged <- readRDS(paste0(rds_path, "HH29_merged_unintegrated_261204.rds"))
+
+sample_levels <- sort(unique(as.character(seu_merged$orig.ident)))
+seu_merged$orig.ident <- factor(as.character(seu_merged$orig.ident), levels = sample_levels)
+seu_merged$sex        <- factor(as.character(seu_merged$sex), levels = c("male", "female"))
+seu_merged$Phase      <- factor(as.character(seu_merged$Phase), levels = c("G1", "S", "G2M"))
+
+# Verify required metadata columns exist before running SCTransform
+req_cols <- c("orig.ident", "percent.mt", "sex", "S.Score", "G2M.Score", "percent.Ribosomal", "Phase")
+missing_cols <- setdiff(req_cols, colnames(seu_merged@meta.data))
+if (length(missing_cols) > 0) {
+  stop("Missing required metadata columns: ", paste(missing_cols, collapse = ", "))
+}
+
+cat(sprintf(
+  "Loaded %s cells across %d samples (%s)\n",
+  format(ncol(seu_merged), big.mark = ","),
+  length(sample_levels),
+  paste(sample_levels, collapse = ", ")
+))
+```
+
+---
+
+## 2. Per-Sample SCTransform (Selective `sex` Regression for A6–A8)
+
+```{r per-sample-sctransform}
+# Join RNA counts layers temporarily if split so SplitObject cleanly separates each library
+if (length(Layers(seu_merged[["RNA"]], search = "^counts")) > 1) {
+  seu_merged[["RNA"]] <- JoinLayers(seu_merged[["RNA"]])
+}
+
+seu_list <- SplitObject(seu_merged, split.by = "orig.ident")
+seu_list <- seu_list[sample_levels]
+
+# Track exact covariates regressed per sample for reproducibility
+regression_log <- list()
+
+seu_sct_list <- setNames(lapply(sample_levels, function(sid) {
+  seu <- seu_list[[sid]]
+  n_sex_levels <- length(unique(na.omit(as.character(seu$sex))))
+
+  # Regress sex ONLY in target mixed pools (A6, A7, A8) and only if both sexes exist
+  if (sid %in% sex_regress_sids && n_sex_levels >= 2) {
+    vars_use <- c("percent.mt", "sex", "S.Score", "G2M.Score", "percent.Ribosomal")
+  } else {
+    vars_use <- c("percent.mt", "S.Score", "G2M.Score", "percent.Ribosomal")
+  }
+
+  message(sprintf(
+    "Running SCTransform on %s (%d cells) | vars.to.regress = c(%s)",
+    sid, ncol(seu), paste(vars_use, collapse = ", ")
+  ))
+
+  regression_log[[sid]] <<- data.frame(
+    Sample             = sid,
+    Cells              = ncol(seu),
+    Male_Cells         = sum(seu$sex == "male", na.rm = TRUE),
+    Female_Cells       = sum(seu$sex == "female", na.rm = TRUE),
+    Regressed_Vars     = paste(vars_use, collapse = ", "),
+    stringsAsFactors   = FALSE
+  )
+
+  SCTransform(
+    seu,
+    assay           = "RNA",
+    new.assay.name  = "SCT",
+    vars.to.regress = vars_use,
+    vst.flavor      = "v2",
+    verbose         = FALSE
+  )
+}), sample_levels)
+
+kable(
+  dplyr::bind_rows(regression_log),
+  caption = "Per-Sample SCTransform Covariate Regression Summary"
+)
+```
+
+---
+
+## 3. Consensus Feature Selection, Unified Split-Layer Merge & PCA (30 PCs)
+
+```{r merge-sct-and-pca, fig.width=8, fig.height=4.5}
+# Select consensus variable features across all SCT sample models
+sct_features <- SelectIntegrationFeatures(
+  object.list = seu_sct_list,
+  nfeatures   = n_hvg,
+  verbose     = FALSE
+)
+
+# Merge SCT-normalized objects back into a unified Seurat v5 object (retains per-sample SCT layers)
+seu_sct <- merge(
+  x       = seu_sct_list[[1]],
+  y       = seu_sct_list[-1],
+  project = "BOE8831_HH29_SCT"
+)
+
+DefaultAssay(seu_sct) <- "SCT"
+VariableFeatures(seu_sct) <- sct_features
+
+# Restore factor ordering on merged metadata
+seu_sct$orig.ident <- factor(as.character(seu_sct$orig.ident), levels = sample_levels)
+seu_sct$sex        <- factor(as.character(seu_sct$sex), levels = c("male", "female"))
+seu_sct$Phase      <- factor(as.character(seu_sct$Phase), levels = c("G1", "S", "G2M"))
+
+# Free intermediate split lists to keep HPC memory footprint low
+rm(seu_list, seu_sct_list)
+gc(verbose = FALSE)
+
+# Run PCA using top 30 PCs (with container-safe SVD fallback if bypass_irlba_pca = TRUE)
+if (bypass_irlba_pca) {
+  message("Running container-safe SVD PCA (bypassing irlba)...")
+  scale_layers <- Layers(seu_sct[["SCT"]], search = "^scale\\.data")
+  scaled_list <- lapply(scale_layers, function(lyr) {
+    mat <- LayerData(seu_sct[["SCT"]], layer = lyr)
+    avail <- intersect(sct_features, rownames(mat))
+    out <- matrix(0, nrow = length(sct_features), ncol = ncol(mat),
+                  dimnames = list(sct_features, colnames(mat)))
+    out[avail, ] <- as.matrix(mat[avail, , drop = FALSE])
+    out
+  })
+  scaled_mat <- do.call(cbind, scaled_list)[, Cells(seu_sct), drop = FALSE]
+
+  svd_res <- svd(t(scaled_mat), nu = n_pcs, nv = n_pcs)
+  embeddings <- sweep(svd_res$u, 2, svd_res$d[seq_len(n_pcs)], `*`)
+  rownames(embeddings) <- Cells(seu_sct)
+  colnames(embeddings) <- paste0("PC_", seq_len(n_pcs))
+
+  loadings <- svd_res$v
+  rownames(loadings) <- sct_features
+  colnames(loadings) <- paste0("PC_", seq_len(n_pcs))
+
+  seu_sct[["pca"]] <- CreateDimReducObject(
+    embeddings = embeddings,
+    loadings   = loadings,
+    stdev      = svd_res\$d[seq_len(n_pcs)] / sqrt(max(1, ncol(seu_sct) - 1)),
+    key        = "PC_",
+    assay      = "SCT"
+  )
+} else {
+  seu_sct <- RunPCA(
+    seu_sct,
+    assay    = "SCT",
+    features = sct_features,
+    npcs     = n_pcs,
+    verbose  = FALSE
+  )
+}
+
+ElbowPlot(seu_sct, ndims = n_pcs) +
+  ggtitle(sprintf("SCT PCA Elbow Plot (Top %d PCs)", n_pcs)) +
+  theme_bw(base_size = 11)
+```
+
+---
+
+## 4. Neighbors, Multi-Resolution Clustering & UMAP (Top 30 PCs)
+
+```{r neighbors-clusters-umap}
+seu_sct <- FindNeighbors(
+  seu_sct,
+  reduction = "pca",
+  dims      = 1:n_pcs,
+  verbose   = FALSE
+)
+
+seu_sct <- FindClusters(
+  seu_sct,
+  resolution = cluster_res,
+  verbose    = FALSE
+)
+
+seu_sct <- RunUMAP(
+  seu_sct,
+  reduction = "pca",
+  dims      = 1:n_pcs,
+  seed.use  = 42,
+  verbose   = FALSE
+)
+
+Idents(seu_sct) <- default_res
+
+# Cluster count summary across tested resolutions
+res_summary <- data.frame(
+  Resolution = paste0("SCT_snn_res.", cluster_res),
+  N_Clusters = sapply(paste0("SCT_snn_res.", cluster_res), function(col) {
+    length(unique(seu_sct@meta.data[[col]]))
+  }),
+  row.names = NULL
+)
+kable(res_summary, caption = "Number of Clusters Identified Across Resolutions (SCT, Top 30 PCs)")
+```
+
+---
+
+## 5. Diagnostic UMAP Verification (Verify Covariate Regression & Replicate Overlap)
+
+```{r sct-umap-diagnostics, fig.width=16, fig.height=15}
+p_clust <- DimPlot(seu_sct, reduction = "umap", group.by = default_res, label = TRUE, repel = TRUE) +
+  ggtitle(sprintf("SCT Clusters (%s)", default_res)) +
+  NoLegend()
+
+p_sample <- DimPlot(seu_sct, reduction = "umap", group.by = "orig.ident", shuffle = TRUE) +
+  ggtitle("Sample / Replicate (orig.ident)")
+
+p_phase <- DimPlot(seu_sct, reduction = "umap", group.by = "Phase", shuffle = TRUE) +
+  scale_color_manual(values = c("G1" = "#718096", "S" = "#38A169", "G2M" = "#DD6B20")) +
+  ggtitle("Cell Cycle Phase (Post-Regression)")
+
+p_sex <- DimPlot(seu_sct, reduction = "umap", group.by = "sex", shuffle = TRUE) +
+  scale_color_manual(values = c("male" = "#3182CE", "female" = "#D53F8C")) +
+  ggtitle("Assigned Sex (Regressed in A6–A8)")
+
+p_doublet <- DimPlot(seu_sct, reduction = "umap", group.by = "scDblFinder.class",
+                     order = c("doublet", "singlet")) +
+  scale_color_manual(values = c("singlet" = "#3182CE", "doublet" = "#D53F8C")) +
+  ggtitle("Remaining Doublet Predictions")
+
+p_qc <- FeaturePlot(
+  seu_sct,
+  features = c("nFeature_RNA", "percent.mt", "log10GenesPerUMI"),
+  ncol     = 3
+)
+
+((p_clust | p_sample | p_phase) / (p_sex | p_doublet | plot_spacer()) / p_qc) +
+  plot_layout(heights = c(1, 1, 1))
+```
+
+```{r sct-split-by-sample-umap, fig.width=18, fig.height=8}
+DimPlot(seu_sct, reduction = "umap", split.by = "orig.ident", ncol = 5) +
+  ggtitle("SCT UMAP Split by Sample (Check Replicate Overlap Across A1–A9)") +
+  NoLegend()
+```
+
+---
+
+## 6. Save Processed SCT Object
+
+```{r save-sct-rds}
+saveRDS(seu_sct, file = output_rds)
+message("Saved SCT + PCA + UMAP object to: ", output_rds)
+```
